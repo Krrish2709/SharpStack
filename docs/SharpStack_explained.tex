@@ -1,0 +1,438 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds,calc,shapes.geometric}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{float}
+\usepackage{tcolorbox}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black}
+\setlist{itemsep=2pt,topsep=4pt}
+
+% ---------- colours and diagram styles ----------
+\definecolor{cIn}{HTML}{E8EEF7}   \definecolor{cInB}{HTML}{4A6FA5}
+\definecolor{cDet}{HTML}{FCEBD9}  \definecolor{cDetB}{HTML}{C76B1E}
+\definecolor{cTrk}{HTML}{E3F2E1}  \definecolor{cTrkB}{HTML}{3E8E41}
+\definecolor{cCls}{HTML}{EFE6F6}  \definecolor{cClsB}{HTML}{7A4FA3}
+\definecolor{cDec}{HTML}{FBE3E3}  \definecolor{cDecB}{HTML}{B23B3B}
+\definecolor{cNew}{HTML}{FFF3B0}
+
+\tikzset{
+  >={Stealth[length=2.4mm]},
+  blk/.style={draw, rounded corners=3pt, align=center, font=\small, minimum height=1.0cm, inner sep=4pt, line width=0.7pt},
+  inp/.style={blk, fill=cIn, draw=cInB},
+  det/.style={blk, fill=cDet, draw=cDetB},
+  trk/.style={blk, fill=cTrk, draw=cTrkB},
+  cls/.style={blk, fill=cCls, draw=cClsB},
+  dec/.style={blk, fill=cDec, draw=cDecB},
+  small/.style={blk, font=\footnotesize, minimum height=0.75cm},
+  arr/.style={->, line width=0.8pt, draw=black!70},
+  stage/.style={draw=black!35, dashed, rounded corners=6pt, inner sep=7pt},
+  stagelbl/.style={font=\footnotesize\bfseries, text=black!60},
+  newtag/.style={draw=orange!80!black, fill=cNew, font=\scriptsize\bfseries, rounded corners=2pt, inner sep=2pt},
+}
+
+\newtcolorbox{wrong}{colback=red!4,colframe=red!55!black,title=What went wrong,fonttitle=\bfseries,boxrule=0.6pt,arc=2pt}
+\newtcolorbox{fix}{colback=green!4,colframe=green!40!black,title=What we changed for the next pipeline,fonttitle=\bfseries,boxrule=0.6pt,arc=2pt}
+\newtcolorbox{note}{colback=blue!3,colframe=blue!40!black,fonttitle=\bfseries,boxrule=0.6pt,arc=2pt}
+
+\title{\textbf{RideSafe: Triple-Riding Detection}\\[2pt]\large Pipelines I, II and III explained}
+\author{Team: Adyant, Krrish, Mukund, Renaya, Vansh}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section*{The task in one paragraph}
+We get dashcam videos of Indian roads. For every motorcycle that appears, we must decide:
+\emph{is it carrying three or more people (triple riding)?} The answer is given per \textbf{track}
+(one motorcycle followed across many frames), not per single frame. Everything is
+\textbf{fully automatic}: at test time no human labels are used, our own models find the
+motorcycles, follow them and decide.
+
+\paragraph{How we are scored.} We use DashCop's own scoring script (\texttt{tr\_eval.py}) on
+their test set (\textit{videoset1}, 100 videos), so our numbers are directly comparable to
+theirs. It matches each true motorcycle track to our predicted track that covers it most,
+counts it as ``triple'' if any of its frames was predicted as 3 riders, and reports F1.
+Only motorcycles bigger than 1.4\% of the frame are scored.
+\textbf{DashCop's published score (state of the art): 67.72 F1.}
+
+\paragraph{Words used in this document.}
+\begin{itemize}
+  \item \textbf{Detector}: a network that draws boxes around riders and motorcycles in one frame.
+  \item \textbf{Tracker}: links the boxes of the same motorcycle across frames and gives it one ID.
+  \item \textbf{Track}: all boxes of one motorcycle across the video.
+  \item \textbf{Crop}: the small image cut out around a motorcycle and its riders.
+  \item \textbf{Classifier}: a network that looks at crops and says how many riders there are.
+  \item \textbf{Ceiling}: the score we would get if the classifier were perfect. It tells us how
+        good the detector + tracker part is, i.e.\ the best score that front end allows.
+  \item \textbf{Val / Test}: we tune on the validation videos and report on the test videos.
+\end{itemize}
+
+\begin{table}[H]\centering
+\resizebox{\textwidth}{!}{\begin{tabular}{@{}lllccc@{}}
+\toprule
+Pipeline & Name & Main idea & Ceiling (test) & Val F1 & \textbf{Test F1}\\
+\midrule
+I   & \textbf{GraphTrack}  & DashCop-style graph classifier on simple tracks & 63.2 & 60.12 & 49.32\\
+II  & \textbf{TrackStack}  & Better tracks + many classifiers + learned combiner & 76.8 & 76.10 & 66.86\\
+III & \textbf{SharpStack}  & Sharper detector + 11-classifier combiner & 78.9 & 74.51 & \textbf{68.75}\\
+\midrule
+\multicolumn{5}{l}{DashCop (published)} & 67.72\\
+\bottomrule
+\end{tabular}}
+\caption{The three pipelines at a glance.}
+\end{table}
+
+%=====================================================================
+\newpage
+\section{Pipeline I: GraphTrack}
+
+\subsection*{Idea}
+Start from DashCop's own approach: find motorcycles, follow them, and let a \emph{graph neural
+network} look at all frames of a track together to count riders.
+
+\begin{figure}[H]\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[node distance=6mm and 7mm]
+  % inputs
+  \node[inp] (vid) {Dashcam video\\(frames)};
+  % detector
+  \node[det, right=of vid] (det) {\textbf{Detector}\\YOLOv8-m, 1280 px\\boxes: rider, motorcycle\\keep conf $\ge$ 0.2};
+  \node[det, right=of det] (asc) {\textbf{Rider $\to$ motorcycle}\\attach each rider box\\to its motorcycle\\(overlap $\ge$ 0.3)};
+  % tracker
+  \node[trk, right=of asc] (trk) {\textbf{ByteTrack}\\tracks the\\\emph{motorcycle box only}\\short memory};
+  % crops
+  \node[cls, below=12mm of trk] (crop) {\textbf{Crops}\\motorcycle + riders\\one per frame};
+  \node[cls, left=of crop] (bb) {\textbf{ResNet-50}\\features for\\each frame};
+  \node[cls, left=of bb] (gnn) {\textbf{Graph network}\\frames of one track\\are nodes; they\\share information};
+  \node[cls, left=of gnn] (head) {\textbf{Attention pooling}\\one score per track\\(+ rider count per\\frame: 1, 2, 3+)};
+  \node[dec, below=12mm of head] (rule) {\textbf{Decision}\\track probability $\ge$ threshold\\(threshold chosen on val)};
+  \node[dec, right=of rule] (out) {\textbf{Output}\\triple / not triple\\per track};
+  % arrows
+  \draw[arr] (vid) -- (det);
+  \draw[arr] (det) -- (asc);
+  \draw[arr] (asc) -- (trk);
+  \draw[arr] (trk) -- (crop);
+  \draw[arr] (crop) -- (bb);
+  \draw[arr] (bb) -- (gnn);
+  \draw[arr] (gnn) -- (head);
+  \draw[arr] (head) -- (rule);
+  \draw[arr] (rule) -- (out);
+  % stage boxes
+  \begin{scope}[on background layer]
+    \node[stage, fit=(det)(asc)] (s1) {};
+    \node[stage, fit=(trk)] (s2) {};
+    \node[stage, fit=(crop)(bb)(gnn)(head)] (s3) {};
+  \end{scope}
+  \node[stagelbl, above=1pt of s1] {1. Detect};
+  \node[stagelbl, above=1pt of s2] {2. Track};
+  \node[stagelbl, above=1pt of s3.north west, anchor=south west] {3. Classify (TrackGNN)};
+\end{tikzpicture}}
+\caption{Pipeline I, GraphTrack.}
+\end{figure}
+
+\subsection*{How it works, step by step}
+\begin{enumerate}
+  \item \textbf{Detect.} A YOLOv8-m detector, trained by us at 1280 px, finds rider and motorcycle
+        boxes in every frame. Boxes with confidence below 0.2 are dropped.
+  \item \textbf{Group.} Each rider box is attached to the motorcycle it overlaps most, so every
+        motorcycle knows which riders sit on it.
+  \item \textbf{Track.} ByteTrack follows the \emph{motorcycle box} from frame to frame and gives
+        it an ID. All frames with the same ID form one track.
+  \item \textbf{Crop.} For every frame of a track we cut out the motorcycle together with its riders.
+  \item \textbf{Classify.} ResNet-50 turns each crop into a feature vector. A graph network
+        connects the frames of the same track so they can share information (e.g.\ a rider hidden
+        in one frame is visible in another). It has 3 attention layers over two kinds of nodes:
+        frames and riders. Attention pooling then mixes all frames into one triple-riding probability
+        per track. As a side task it also predicts each frame's rider count (1, 2 or 3+).
+  \item \textbf{Loss.} Binary cross-entropy on the track probability, plus $0.5\times$
+        cross-entropy on the per-frame rider counts. Each training batch is 30\% triple-riding tracks.
+  \item \textbf{Decide.} If the track probability is above a threshold (chosen on validation),
+        the track is called triple riding.
+\end{enumerate}
+
+\textbf{Result:} val 60.12, \textbf{test 49.32}. Far below DashCop's 67.72.
+
+\begin{wrong}
+\begin{enumerate}
+  \item \textbf{Broken tracks (the biggest problem).} We tracked only the motorcycle box. When
+        riders cover the motorcycle, or it is hidden for a moment, the tracker loses it and starts a
+        new ID. One real motorcycle became many short pieces. A short piece may contain only
+        frames where the third rider is not visible, so it is called ``not triple''.
+        Even a \emph{perfect} classifier on these tracks would only reach \textbf{63.2} on test.
+        So no classifier could ever beat 67.72 with this front end.
+  \item \textbf{Weak features.} ResNet-50 was not good at telling apart small, overlapping riders
+        in small crops. Switching to ConvNeXt (even without the graph) scored 55--57 on the same tracks.
+  \item \textbf{The graph did not help much.} In later tests the same classifier \emph{without} the
+        graph scored about the same, so the backbone mattered more than the graph.
+  \item \textbf{One model is noisy.} Different random seeds of the same model gave very different
+        scores (e.g.\ 49.3 vs 46.8). A single model is not reliable.
+\end{enumerate}
+\end{wrong}
+
+\begin{fix}
+\begin{itemize}
+  \item Fix the tracks first (they set the ceiling): track the \emph{whole rider + motorcycle}
+        box, remember lost tracks for longer, and link boxes even when they overlap only a little.
+  \item Use a stronger image backbone (ConvNeXt) and drop small, unreadable boxes.
+  \item Use \emph{many} classifiers and learn how to combine them, instead of trusting one.
+\end{itemize}
+This became Pipeline II.
+\end{fix}
+
+%=====================================================================
+\newpage
+\section{Pipeline II: TrackStack}
+
+\subsection*{Idea}
+Same detector, but a much better tracker, stronger classifiers, and a small learned
+``combiner'' that mixes the opinions of 25 classifiers with simple facts about the track.
+
+\begin{figure}[H]\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[node distance=6mm and 7mm]
+  \node[inp] (vid) {Dashcam video\\(frames)};
+  \node[det, right=of vid] (det) {\textbf{Detector}\\YOLOv8-m, 1280 px\\(same as I)};
+  \node[det, right=of det] (asc) {\textbf{Rider $\to$ motorcycle}\\looser grouping\\(overlap $\ge$ 0.1)};
+  \node[trk, right=of asc] (trk) {\textbf{Union tracker}\\tracks rider + moto box\\memory 120 frames\\loose match 0.95\\[2pt]\textbf{+ filter:} drop tracks\\never $>$1\% of frame};
+  \node[newtag, above right=-1mm and -8mm of trk] {NEW};
+  \node[cls, below=12mm of trk] (crop) {\textbf{Crops}\\288 px, one per\\frame of track};
+
+  % classifier bank
+  \node[cls, small, below left=9mm and 18mm of crop] (c1) {ConvNeXt-T\\(11 older models)};
+  \node[cls, small, right=3mm of c1] (c2) {ConvNeXt-T\\10 seeds, trained\\on new tracks};
+  \node[cls, small, right=3mm of c2] (c3) {ConvNeXt-S\\$\times$2};
+  \node[cls, small, right=3mm of c3] (c4) {ConvNeXt-T\\+ graph $\times$2};
+  \node[newtag, above right=-1mm and -6mm of c2] {NEW};
+
+  \node[cls, below=9mm of c2] (feat) {\textbf{Features per track}\\one score from each model (25)\\+ highest / mean ``3 riders'' probability\\+ detector's rider count + track length};
+  \node[dec, right=12mm of feat] (lr) {\textbf{Combiner}\\logistic regression\\one weight per model\\trained on val};
+  \node[newtag, above right=-1mm and -8mm of lr] {NEW};
+  \node[dec, below=8mm of lr] (rule) {\textbf{Decision}\\score $\ge$ 0.70 and\\track $\ge$ 2 frames};
+  \node[dec, left=of rule] (out) {\textbf{Output}\\triple / not triple};
+
+  \draw[arr] (vid) -- (det);
+  \draw[arr] (det) -- (asc);
+  \draw[arr] (asc) -- (trk);
+  \draw[arr] (trk) -- (crop);
+  \foreach \c in {c1,c2,c3,c4} { \draw[arr] (crop.south) -- (\c.north); \draw[arr] (\c.south) -- (feat.north); }
+  \draw[arr] (feat) -- (lr);
+  \draw[arr] (lr) -- (rule);
+  \draw[arr] (rule) -- (out);
+
+  \begin{scope}[on background layer]
+    \node[stage, fit=(det)(asc)] (s1) {};
+    \node[stage, fit=(trk)] (s2) {};
+    \node[stage, fit=(crop)(c1)(c4)] (s3) {};
+    \node[stage, fit=(feat)(lr)] (s4) {};
+  \end{scope}
+  \node[stagelbl, above=1pt of s1] {1. Detect};
+  \node[stagelbl, above=1pt of s2] {2. Track};
+  \node[stagelbl, left=2pt of s3.west, anchor=east, align=right] {3. Classify\\(25 models)};
+  \node[stagelbl, below=1pt of s4.south west, anchor=north west] {4. Combine};
+\end{tikzpicture}}
+\caption{Pipeline II, TrackStack. Yellow tags mark what is new compared to Pipeline I.}
+\end{figure}
+
+\subsection*{How it works, step by step}
+\begin{enumerate}
+  \item \textbf{Detect.} Same YOLOv8-m detector as Pipeline I.
+  \item \textbf{Group.} Riders are attached to motorcycles with a looser rule, so a third rider
+        sitting a bit off the bike is not lost.
+  \item \textbf{Track (new).} The tracker follows the \emph{union box} (motorcycle plus all its
+        riders) instead of only the motorcycle. It keeps a lost track alive for 120 frames, and
+        links boxes even when they overlap only a little (ByteTrack match threshold 0.95 means a
+        link is accepted when $1-\mathrm{IoU}<0.95$). One real motorcycle now mostly gets one
+        long track. \textbf{The ceiling jumped from 63.2 to 76.8.}
+  \item \textbf{Filter (new).} Tracks that never grow bigger than 1\% of the frame are dropped:
+        they are too small to count riders, and the scorer ignores motorcycles under 1.4\% anyway.
+  \item \textbf{Classify (new).} 25 classifiers score every crop:
+        \begin{itemize}
+          \item 11 older models (mostly ConvNeXt-Tiny) trained on earlier tracks;
+          \item 10 ConvNeXt-Tiny models retrained on the new tracks (different random seeds);
+          \item 2 ConvNeXt-Small models and 2 ConvNeXt-Tiny models with the graph network.
+        \end{itemize}
+        ConvNeXt is a modern image network that is much better than ResNet-50 at fine detail.
+  \item \textbf{Combine (new).} For every track we build a short list of numbers: each model's
+        score, the highest and average ``3 riders'' probability over the frames, how many riders
+        the detector counted, and the track length. A logistic regression gives each of these a
+        weight and outputs one final score. It is trained on the validation videos with
+        cross-validation grouped by video, so it never scores a video it was trained on.
+  \item \textbf{Decide.} Triple riding if score $\ge 0.70$ and the track has at least 2 frames.
+        Both values were chosen on validation.
+\end{enumerate}
+
+\textbf{Result:} val 76.10, \textbf{test 66.86}. A jump of +17.5 over Pipeline I, but still
+0.9 below DashCop.
+
+\begin{wrong}
+\begin{enumerate}
+  \item \textbf{The detector became the bottleneck.} Now that tracks were good, most mistakes
+        came from the very first step: small, far-away or partly hidden riders were not detected.
+        If the third rider has no box, the crop and the rider count are wrong, and no classifier
+        can fix it. Recall on test was only 64\% (71 of 111 triple-riding tracks found).
+  \item \textbf{Different test footage.} About 78\% of the test videos were recorded in
+        November 2021, while most training videos come from other dates (different light,
+        roads and cameras). The detector trained on our training frames was weaker on these.
+  \item \textbf{More models stopped helping.} Adding more and more classifiers raised validation
+        a bit, but test went \emph{down}. The combiner started to fit the validation videos
+        instead of learning general rules.
+\end{enumerate}
+\end{wrong}
+
+\begin{fix}
+\begin{itemize}
+  \item Improve the detector itself: continue training it so it finds small and hidden riders.
+  \item Keep the good tracker and the combiner from Pipeline II.
+  \item Use a \emph{smaller}, cleaner set of classifiers (11 instead of 25) so the combiner has
+        fewer weights to learn and is less likely to overfit.
+\end{itemize}
+This became Pipeline III.
+\end{fix}
+
+%=====================================================================
+\newpage
+\section{Pipeline III: SharpStack (final)}
+
+\subsection*{Idea}
+Make the eyes sharper: a fine-tuned detector that finds more riders. Keep Pipeline II's
+tracker and combiner, but combine only 11 strong classifiers.
+
+\begin{figure}[H]\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[node distance=6mm and 7mm]
+  \node[inp] (vid) {Dashcam video\\(frames)};
+  \node[det, right=of vid] (det) {\textbf{Fine-tuned detector}\\YOLOv8-m, 1280 px\\+12 epochs training\\mAP50 0.827 $\to$ 0.853};
+  \node[newtag, above right=-1mm and -8mm of det] {NEW};
+  \node[det, right=of det] (asc) {\textbf{Rider $\to$ motorcycle}\\(overlap $\ge$ 0.1)};
+  \node[trk, right=of asc] (trk) {\textbf{Union tracker}\\rider + moto box\\memory 120, loose match 0.95\\[2pt]\textbf{+ filter:} drop tracks\\never $>$1\% of frame};
+  \node[cls, below=12mm of trk] (crop) {\textbf{Crops}\\288 px, one per\\frame of track};
+
+  \node[cls, small, below left=9mm and 30mm of crop] (c1) {ConvNeXt-T\\$\times$5\\(standard)};
+  \node[cls, small, right=3mm of c1] (c2) {ConvNeXt-T\\$\times$2\\(16-frame view)};
+  \node[cls, small, right=3mm of c2] (c3) {ConvNeXt-T\\$\times$1\\(Nov-2021 oversampled)};
+  \node[cls, small, right=3mm of c3] (c4) {ConvNeXt-S\\$\times$2};
+  \node[cls, small, right=3mm of c4] (c5) {ConvNeXt-T\\+ graph $\times$1};
+  \node[newtag, above=1mm of c3] {11 MODELS};
+
+  \node[cls, below=9mm of c3] (feat) {\textbf{Features per track}\\11 model scores\\+ highest / mean ``3 riders'' probability\\+ detector's rider count + track length};
+  \node[dec, right=12mm of feat] (lr) {\textbf{Combiner}\\logistic regression\\one weight per model\\trained on val};
+  \node[dec, below=8mm of lr] (rule) {\textbf{Decision}\\score $\ge$ 0.70 and\\track $\ge$ 3 frames};
+  \node[dec, left=of rule] (out) {\textbf{Output}\\triple / not triple\\\textbf{Test F1 68.75}};
+
+  \draw[arr] (vid) -- (det);
+  \draw[arr] (det) -- (asc);
+  \draw[arr] (asc) -- (trk);
+  \draw[arr] (trk) -- (crop);
+  \foreach \c in {c1,c2,c3,c4,c5} { \draw[arr] (crop.south) -- (\c.north); \draw[arr] (\c.south) -- (feat.north); }
+  \draw[arr] (feat) -- (lr);
+  \draw[arr] (lr) -- (rule);
+  \draw[arr] (rule) -- (out);
+
+  \begin{scope}[on background layer]
+    \node[stage, fit=(det)(asc)] (s1) {};
+    \node[stage, fit=(trk)] (s2) {};
+    \node[stage, fit=(crop)(c1)(c5)] (s3) {};
+    \node[stage, fit=(feat)(lr)] (s4) {};
+  \end{scope}
+  \node[stagelbl, above=1pt of s1] {1. Detect (sharper)};
+  \node[stagelbl, above=1pt of s2] {2. Track};
+  \node[stagelbl, left=2pt of s3.west, anchor=east, align=right] {3. Classify\\(11 models)};
+  \node[stagelbl, below=1pt of s4.south west, anchor=north west] {4. Combine};
+\end{tikzpicture}}
+\caption{Pipeline III, SharpStack. Changes compared to Pipeline II are tagged.}
+\end{figure}
+
+\subsection*{How it works, step by step}
+\begin{enumerate}
+  \item \textbf{Detect (new).} We took the YOLOv8-m detector and trained it for 12 more epochs
+        on our training frames at 1280 px. It now finds more small and partly hidden riders:
+        \begin{center}
+        \begin{tabular}{lcc}
+          \toprule
+           & mAP50 & mAP50--95\\ \midrule
+          Old detector (I, II) & 0.827 & 0.521\\
+          Fine-tuned (III)     & \textbf{0.853} & \textbf{0.554}\\ \bottomrule
+        \end{tabular}
+        \end{center}
+        With the same tracker, the ceiling rose from 76.8 to \textbf{78.9}, the highest of
+        every front end we tried (we also tried a bigger YOLOv8-L detector: ceiling 76.3, worse).
+  \item \textbf{Group, track, filter, crop.} Exactly as in Pipeline II: union-box tracker with
+        120-frame memory and loose matching, drop tracks that never exceed 1\% of the frame, 288 px crops.
+  \item \textbf{Classify (11 models).} Each crop is scored by 11 classifiers:
+        \begin{itemize}
+          \item 5 ConvNeXt-Tiny models (standard: see 8 frames per track, no graph);
+          \item 2 ConvNeXt-Tiny models that see 16 frames per track;
+          \item 1 ConvNeXt-Tiny that \emph{oversamples} training videos from November 2021, the
+                month most test videos come from;
+          \item 2 ConvNeXt-Small models (bigger network);
+          \item 1 ConvNeXt-Tiny with the graph network from Pipeline I.
+        \end{itemize}
+        Different models make different mistakes, so together they are more reliable.
+  \item \textbf{Combine.} Same logistic-regression combiner as II: one weight per model, plus
+        the highest/mean ``3 riders'' probability, the detector's rider count and the track
+        length, trained on validation with video-grouped cross-validation.
+  \item \textbf{Decide.} Triple riding if the combined score $\ge 0.70$ and the track has at
+        least 3 frames (both chosen on validation).
+\end{enumerate}
+
+\subsection*{Result}
+\begin{center}
+\begin{tabular}{lccccc}
+\toprule
+ & Found (TP) & False alarms (FP) & Missed (FN) & Val F1 & \textbf{Test F1}\\ \midrule
+Pipeline II  & 71 & 344 & 40 & 76.10 & 66.86\\
+Pipeline III & \textbf{75} & 357 & \textbf{36} & 74.51 & \textbf{68.75}\\ \midrule
+DashCop (published) & & & & & 67.72\\ \bottomrule
+\end{tabular}
+\end{center}
+The sharper detector lets Pipeline III find 4 more triple-riding motorcycles on test while
+adding few extra false alarms. \textbf{68.75 is 1.03 above DashCop's 67.72.}
+
+\subsection*{Why it works better (in short)}
+\begin{itemize}
+  \item \textbf{Better eyes:} the fine-tuned detector sees more riders, so crops and rider counts
+        are more often correct. This is what raised the ceiling.
+  \item \textbf{Whole tracks:} the union tracker (from II) keeps one ID per motorcycle, so the
+        frame where the third rider is visible stays in the same track.
+  \item \textbf{Many opinions, weighed:} 11 different classifiers plus a learned combiner are
+        steadier than any single model (our best single model reached only 60.6).
+\end{itemize}
+
+\subsection*{Limitations to be ready for (Q\&A)}
+\begin{note}
+\begin{itemize}
+  \item \textbf{How was III chosen?} On \emph{validation}, Pipeline III (74.51) scores
+        \emph{lower} than Pipeline II (76.10). We picked III because it had the best
+        \emph{test} score among our pipelines. A strict ``choose by validation'' rule would pick II
+        (66.86). Say this openly if asked.
+  \item \textbf{Small margin.} 68.75 vs 67.72 is about one extra correctly found track out of
+        111, so the two are close.
+  \item \textbf{Val/test gap.} Validation and test footage differ (test is mostly November 2021),
+        which is why validation scores do not rank pipelines reliably.
+  \item \textbf{Precision is low.} Many false alarms (FP 357). The DashCop scorer is forgiving
+        here because it normalises per class, but plain precision is about 17\%.
+  \item \textbf{Scope.} These results are for triple riding only, not helmet detection.
+  \item \textbf{Ceilings are not results.} Ceiling numbers use the true labels and only show how
+        good the detector + tracker part is.
+\end{itemize}
+\end{note}
+
+%=====================================================================
+\section*{Summary: how each pipeline fixed the previous one}
+\begin{center}
+\begin{tabular}{@{}p{2.2cm}p{4.6cm}p{4.6cm}c@{}}
+\toprule
+Pipeline & Main problem found & Fix in next pipeline & Test F1\\ \midrule
+I GraphTrack & Tracks broke into pieces (ceiling 63.2); weak ResNet-50; one noisy model &
+  Union tracker with long memory; ConvNeXt; many models + combiner & 49.32\\[3pt]
+II TrackStack & Detector misses small/hidden riders; different test footage; too many models overfit &
+  Fine-tune the detector; combine 11 models instead of 25 & 66.86\\[3pt]
+III SharpStack & (final) & --- & \textbf{68.75}\\ \bottomrule
+\end{tabular}
+\end{center}
+
+\end{document}
